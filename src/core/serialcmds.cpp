@@ -1,4 +1,7 @@
 #include "serialcmds.h"
+#ifdef POCKETSENTINEL_USB
+#include <WiFi.h>
+#endif
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -47,6 +50,15 @@ void handleSerialCommands(SerialCli &serialCli) {
     if (!serialDevice->available()) return;
 
     String cmd_str = serialDevice->readStringUntil('\n');
+#ifdef POCKETSENTINEL_USB
+    if (cmd_str == "PS1 SNAPSHOT") {
+        bool connected = WiFi.status() == WL_CONNECTED;
+        serialDevice->printf("PS1 %lu %lu %u %d\n",
+            (unsigned long)ESP.getFreeHeap(), (unsigned long)(millis()/1000),
+            connected ? 1u : 0u, connected ? WiFi.RSSI() : 0);
+        return;
+    }
+#endif
     Serial.println("COMMAND: " + cmd_str);
     serialCli.parse(cmd_str);
     serialDevice->print("# "); // prompt

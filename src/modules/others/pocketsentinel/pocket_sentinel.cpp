@@ -9,6 +9,7 @@
 #include "core/wifi/wifi_common.h"
 #include "lab_access.h"
 #include "tiny_intent.h"
+#include "generate.h"
 
 namespace {
 constexpr const char *reportPath = "/pocketsentinel.csv";
@@ -163,9 +164,45 @@ String sdReply(){
   if(!setupSdCard()) return "SD card unavailable.";
   return String("SD mounted\nCard size: ")+String((unsigned long)(SD.cardSize()/1048576ULL))+" MiB";
 }
+String readTopic(Topic topic) {
+  switch (topic) {
+    case WIFI: return wifiReply();
+    case DEVICE: return deviceReply();
+    case STORAGE: return sdReply();
+    case REPORT: return lastReport();
+    default: return "No remembered diagnostic topic.";
+  }
+}
+
+unsigned observationCondition(Topic topic, const String &observation) {
+  switch (topic) {
+    case DEVICE: return 0;
+    case STORAGE: return observation.startsWith("SD mounted") ? 1 : 6;
+    case WIFI: return observation.startsWith("Connected:") ? 2 : 3;
+    case REPORT:
+      if (observation.startsWith("Recent exercise records")) return 4;
+      return observation.startsWith("No exercise report") ? 5 : 7;
+    default: return PocketLanguage::conditions;
+  }
+}
+
+Topic explanationTopic(String prompt, Topic fallback) {
+  prompt.replace("wi-fi", "wifi");
+  if (prompt.indexOf("wifi") >= 0 || prompt.indexOf("signal") >= 0 ||
+      prompt.indexOf("network") >= 0 || prompt.indexOf("gateway") >= 0) return WIFI;
+  if (prompt.indexOf("heap") >= 0 || prompt.indexOf("memory") >= 0 ||
+      prompt.indexOf("device") >= 0 || prompt.indexOf("uptime") >= 0) return DEVICE;
+  if (prompt.indexOf("storage") >= 0 || prompt.indexOf("card") >= 0 ||
+      prompt.indexOf("capacity") >= 0) return STORAGE;
+  if (prompt.indexOf("report") >= 0 || prompt.indexOf("exercise") >= 0) return REPORT;
+  return fallback;
+}
+
 }
 void pocketSentinelMenu() {
   String lastReply="No response in this session.";
+  Topic sessionTopic=NONE;
+  String observation;
   TopicMemory memory;
   memory.load();
   while(true) {
@@ -185,22 +222,30 @@ void pocketSentinelMenu() {
     Topic topic=NONE;
     if(prompt=="forget memory" || prompt=="clear memory") {
       if(keyboard("",5,"Clear saved topics? Type CLEAR")=="CLEAR")
-        lastReply=memory.clear()?"Saved topics cleared. Exercise CSV retained.":"Could not clear topics.";
+        { sessionTopic=NONE; observation=""; lastReply=memory.clear()?"Saved topics cleared. Exercise CSV retained.":"Could not clear topics."; }
       else lastReply="Memory unchanged.";
     } else if(prompt=="what do you remember" || prompt=="show memory" || prompt=="last topic") {
       memory.load();
       lastReply=memory.summary();
     } else if(prompt=="refresh last topic" || prompt=="refresh") {
-      topic=memory.last();
-      switch(topic) {
-        case WIFI: lastReply=wifiReply();break;
-        case DEVICE: lastReply=deviceReply();break;
-        case STORAGE: lastReply=sdReply();break;
-        case REPORT: lastReply=lastReport();break;
-        default: lastReply="No remembered diagnostic topic.";
+      topic=sessionTopic!=NONE ? sessionTopic : memory.last();
+      lastReply=readTopic(topic);
+    } else if(prompt.startsWith("explain") || prompt.startsWith("what does") ||
+              prompt=="what about that" || prompt=="what did that show") {
+      topic=explanationTopic(prompt,sessionTopic!=NONE ? sessionTopic : memory.last());
+      if(topic==NONE) {
+        lastReply="Which result should I explain? Try Wi-Fi, heap, storage or report.";
+      } else {
+        if(topic!=sessionTopic || !observation.length()) observation=readTopic(topic);
+        sessionTopic=topic;
+        lastReply=String("Observed result\n")+observation+"\n\n"+
+          PocketLanguage::explain(observationCondition(topic, observation));
+        if(!memory.remember(topic)) lastReply+="\nTopic not saved to SD.";
       }
+      showReply(lastReply);
+      continue;
     } else if(prompt=="help" || prompt=="what can you do"){
-      lastReply="Ask for Wi-Fi status, device information, SD card status, recent exercise report, or full exercise. Ask show memory, refresh last topic, or forget memory. Type exit to return.";
+      lastReply="Type explain heap or explain that. Ask for Wi-Fi status, device information, SD card status, recent exercise report, or full exercise. Ask show memory, refresh last topic, or forget memory. Type exit to return.";
     } else if(prompt.indexOf("wifi")>=0 || prompt.indexOf("wi-fi")>=0 || prompt.indexOf("connection details")>=0){
       topic=WIFI;lastReply=wifiReply();
     } else if(prompt.indexOf("report")>=0 || prompt.indexOf("history")>=0 || prompt.indexOf("last exercise")>=0){
@@ -213,6 +258,7 @@ void pocketSentinelMenu() {
       int intent=TinyIntent::infer(prompt);
       lastReply=intent==3?"For the controlled lab exercise, type full exercise. No network action has been started.":"Not a supported command. Type help for the available commands.";
     }
+    if(topic!=NONE) { sessionTopic=topic; observation=lastReply; }
     if(topic!=NONE && !memory.remember(topic)) lastReply+="\nTopic not saved to SD.";
     showReply(lastReply);
   }
