@@ -8,7 +8,7 @@ import java.util.regex.*;
 
 final class Cardputer {
     private static final byte[] REQUEST = "PS1 SNAPSHOT\n".getBytes(StandardCharsets.US_ASCII);
-    private static final Pattern RESULT = Pattern.compile("(?m)^PS1 (\\d{1,10}) (\\d{1,10}) ([01]) (-?\\d{1,3})\\r?$");
+    private static final Pattern RESULT = Pattern.compile("(?m)^(?:# )?PS1 (\\d{1,10}) (\\d{1,10}) ([01]) (-?\\d{1,3})\\r?$");
 
     static UsbDevice find(UsbManager manager) {
         for (UsbDevice device : manager.getDeviceList().values()) {
@@ -49,13 +49,20 @@ final class Cardputer {
                 int n = link.bulkTransfer(input, buffer, buffer.length, 300);
                 if (n <= 0) continue;
                 received.append(new String(buffer, 0, n, StandardCharsets.US_ASCII));
-                int newline = received.lastIndexOf("\n");
-                if (newline < 0) continue;
-                Matcher m = RESULT.matcher(received.substring(0, newline));
-                if (m.find()) return "Free heap " + m.group(1) + " bytes. Uptime " + m.group(2) +
-                    " seconds. Wi-Fi " + ("1".equals(m.group(3)) ? "connected. RSSI " + m.group(4) + " dBm." : "disconnected.");
+                String snapshot = parseSnapshot(received.toString());
+                if (snapshot != null) return snapshot;
             }
             throw new IOException("No snapshot received. Check the firmware and USB data cable.");
         } finally { link.close(); }
+    }
+
+    static String parseSnapshot(String received) {
+        int newline = received.lastIndexOf('\n');
+        if (newline < 0) return null;
+        Matcher match = RESULT.matcher(received.substring(0, newline));
+        if (!match.find()) return null;
+        return "Free heap " + match.group(1) + " bytes. Uptime " + match.group(2) +
+            " seconds. Wi-Fi " + ("1".equals(match.group(3)) ?
+                "connected. RSSI " + match.group(4) + " dBm." : "disconnected.");
     }
 }
