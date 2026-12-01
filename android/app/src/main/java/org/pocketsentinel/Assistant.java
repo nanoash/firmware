@@ -31,7 +31,8 @@ public final class Assistant extends Activity {
     private final BroadcastReceiver grantReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             UsbDevice device = Cardputer.find(usb);
-            setResult(device != null && usb.hasPermission(device) ? "Cardputer authorized." : "USB permission unavailable.");
+            // FIX: Changed from setResult(String) to result.setText(String)
+            result.setText(device != null && usb.hasPermission(device) ? "Cardputer authorized." : "USB permission unavailable.");
         }
     };
 
