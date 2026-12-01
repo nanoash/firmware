@@ -53,9 +53,11 @@ void handleSerialCommands(SerialCli &serialCli) {
 #ifdef POCKETSENTINEL_USB
     if (cmd_str == "PS1 SNAPSHOT") {
         bool connected = WiFi.status() == WL_CONNECTED;
-        serialDevice->printf("PS1 %lu %lu %u %d\n",
+        char response[64];
+        snprintf(response, sizeof(response), "PS1 %lu %lu %u %d\n",
             (unsigned long)ESP.getFreeHeap(), (unsigned long)(millis()/1000),
             connected ? 1u : 0u, connected ? WiFi.RSSI() : 0);
+        serialDevice->print(response);
         return;
     }
 #endif
