@@ -1,3 +1,4 @@
+
 package org.pocketsentinel;
 
 import android.hardware.usb.*;
@@ -93,10 +94,11 @@ final class Cardputer {
             if (link.bulkTransfer(output, cmdBytes, cmdBytes.length, 1000) != cmdBytes.length)
                 throw new IOException("Command send failed.");
             
-            // Clear incoming buffer, then read response
+            // Listen for response
             byte[] buffer = new byte[512];
             long end = SystemClock.elapsedRealtime() + 6000;
             StringBuilder response = new StringBuilder();
+            
             while (SystemClock.elapsedRealtime() < end) {
                 int n = link.bulkTransfer(input, buffer, buffer.length, 100);
                 if (n > 0) {
@@ -106,7 +108,14 @@ final class Cardputer {
                         break;
                     }
                 }
-                Thread.sleep(10);
+                
+                // FIXED: Wrap sleep in try-catch block to handle InterruptedException
+                try {
+                    Thread.sleep(10);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
             }
             return response.toString();
         } finally { link.close(); }
@@ -122,4 +131,3 @@ final class Cardputer {
                 "connected. RSSI " + match.group(4) + " dBm." : "disconnected.");
     }
 }
-   
