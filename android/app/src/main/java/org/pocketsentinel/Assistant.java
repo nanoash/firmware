@@ -1,144 +1,186 @@
 package org.pocketsentinel;
 
+import android.app.*;
+import android.content.*;
 import android.hardware.usb.*;
-import android.os.SystemClock;
-import java.io.IOException;
-import java.nio.charset.StandardCharsets;
+import android.net.Uri;
+import android.os.Bundle;
+import android.view.View;
+import android.widget.*;
+import com.google.mediapipe.tasks.genai.llminference.LlmInference;
+import java.io.*;
+import java.nio.file.*;
+import java.util.concurrent.*;
 import java.util.regex.*;
 
-final class Cardputer {
-    private static final byte[] REQUEST = "PS1 SNAPSHOT\n".getBytes(StandardCharsets.US_ASCII);
-    private static final Pattern RESULT = Pattern.compile("(?m)^(?:# )?PS1 (\\d{1,10}) (\\d{1,10}) ([01]) (-?\\d{1,3})\\r?$");
+public final class Assistant extends Activity {
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private LlmInference model;
+    private UsbManager usb;
+    private TextView result;
+    private EditText prompt;
+    private LinearLayout layout;
+    private CheckBox include;
+    private Button ask, load;
+    private String history = "";
+    private static final String GRANT = "org.pocketsentinel.USB";
+    
+    // Pattern to detect attack commands in model response
+    private static final Pattern CMD_PATTERN = Pattern.compile("\\<\\<CMD:\\s*([A-Z_\\s0-9]+)\\s*>>");
 
-    // === Attack command prefixes ===
-    public static final String CMD_WIFI_DEAUTH = "CMD_WIFI_DEAUTH ";
-    public static final String CMD_BEACON_SPAM = "CMD_BEACON_SPAM ";
-    public static final String CMD_EVIL_PORTAL = "CMD_EVIL_PORTAL ";
-    public static final String CMD_BLE_SPAM = "CMD_BLE_SPAM ";
-    public static final String CMD_BADUSB = "CMD_BADUSB ";
-    public static final String CMD_RF_JAM = "CMD_RF_JAM ";
-    public static final String CMD_STOP = "CMD_STOP ";
-
-    static UsbDevice find(UsbManager manager) {
-        for (UsbDevice device : manager.getDeviceList().values()) {
-            // Vendor 0x303a (Adafruit/Feather), Product 0x1001 (Huzzah ESP32)
-            // Adjust IDs if your specific hardware differs slightly.
-            if (device.getVendorId() == 0x303a && device.getProductId() == 0x1001) return device;
+    private final BroadcastReceiver grantReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            UsbDevice device = Cardputer.find(usb);
+            setResult(device != null && usb.hasPermission(device) ? "Cardputer authorized." : "USB permission unavailable.");
         }
-        return null;
+    };
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        usb = (UsbManager)getSystemService(USB_SERVICE);
+        if (android.os.Build.VERSION.SDK_INT >= 33) registerReceiver(grantReceiver, new IntentFilter(GRANT), RECEIVER_NOT_EXPORTED);
+        else registerReceiver(grantReceiver, new IntentFilter(GRANT));
+        
+        ScrollView scroll = new ScrollView(this);
+        layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int)(16 * getResources().getDisplayMetrics().density);
+        layout.setPadding(pad, pad, pad, pad);
+        scroll.addView(layout);
+        setContentView(scroll);
+        
+        load = button("Import local model", v -> {
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
+            startActivityForResult(pick, 1);
+        });
+        button("Authorize USB Cardputer", v -> {
+            UsbDevice device = Cardputer.find(usb);
+            if (device == null) { result.setText("Connect the Cardputer using a USB data cable."); return; }
+            if (usb.hasPermission(device)) { result.setText("Cardputer authorized."); return; }
+            usb.requestPermission(device, PendingIntent.getBroadcast(this, 0,
+                new Intent(GRANT).setPackage(getPackageName()), PendingIntent.FLAG_IMMUTABLE));
+        });
+        
+        include = new CheckBox(this);
+        include.setText("Read a current Cardputer snapshot with this question");
+        layout.addView(include);
+        
+        prompt = new EditText(this);
+        prompt.setHint("Ask PocketSentinel (try: 'Attack the WiFi network')");
+        prompt.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(1024)});
+        layout.addView(prompt);
+        
+        ask = button("Ask", v -> answer());
+        button("Clear conversation", v -> { history = ""; result.setText("Conversation cleared."); });
+        
+        result = new TextView(this);
+        result.setTextIsSelectable(true);
+        result.setText(modelFile().isFile() ? "Ready. Attack functions unlocked." : "Import a compatible MediaPipe LLM .task model to begin.");
+        layout.addView(result);
     }
 
-    static String snapshot(UsbManager manager, UsbDevice device) throws IOException {
-        if (device == null || !manager.hasPermission(device)) throw new IOException("Connect and authorize the Cardputer.");
-        UsbDeviceConnection link = manager.openDevice(device);
-        if (link == null) throw new IOException("Could not open USB.");
-        try {
-            UsbInterface data = null, control = null;
-            for (int i = 0; i < device.getInterfaceCount(); i++) {
-                UsbInterface iface = device.getInterface(i);
-                if (iface.getInterfaceClass() == UsbConstants.USB_CLASS_CDC_DATA) data = iface;
-                if (iface.getInterfaceClass() == UsbConstants.USB_CLASS_COMM) control = iface;
-            }
-            if (data == null || control == null || !link.claimInterface(data, true))
-                throw new IOException("USB CDC interface unavailable.");
-            
-            UsbEndpoint input = null, output = null;
-            for (int i = 0; i < data.getEndpointCount(); i++) {
-                UsbEndpoint ep = data.getEndpoint(i);
-                if (ep.getType() != UsbConstants.USB_ENDPOINT_XFER_BULK) continue;
-                if (ep.getDirection() == UsbConstants.USB_DIR_IN) input = ep;
-                else output = ep;
-            }
-            if (input == null || output == null) throw new IOException("Missing USB endpoints.");
-            
-            link.controlTransfer(0x21, 0x22, 1, control.getId(), null, 0, 500);
-            byte[] buffer = new byte[512];
-            
-            // Clear buffer
-            for (int i = 0; i < 16 && link.bulkTransfer(input, buffer, buffer.length, 30) > 0; i++) {}
-            
-            // Send Snapshot request
-            if (link.bulkTransfer(output, REQUEST, REQUEST.length, 1000) != REQUEST.length)
-                throw new IOException("Snapshot request failed.");
-            
-            StringBuilder received = new StringBuilder();
-            long end = SystemClock.elapsedRealtime() + 4000;
-            
-            while (SystemClock.elapsedRealtime() < end && received.length() < 8192) {
-                int n = link.bulkTransfer(input, buffer, buffer.length, 300);
-                if (n <= 0) continue;
-                received.append(new String(buffer, 0, n, StandardCharsets.US_ASCII));
-                String snapshot = parseSnapshot(received.toString());
-                if (snapshot != null) return snapshot;
-            }
-            throw new IOException("No snapshot received. Check the firmware and USB data cable.");
-        } finally { link.close(); }
+    private File modelFile() { return new File(getFilesDir(), "assistant.task"); }
+    
+    private Button button(String text, View.OnClickListener listener) {
+        Button b = new Button(this); b.setText(text); b.setOnClickListener(listener); layout.addView(b); return b;
     }
-
-    // === NEW METHOD: send attack commands (Fixed Thread.sleep) ===
-    static String sendCommand(UsbManager manager, UsbDevice device, String command) throws IOException {
-        if (device == null || !manager.hasPermission(device)) throw new IOException("Connect and authorize the Cardputer.");
-        UsbDeviceConnection link = manager.openDevice(device);
-        if (link == null) throw new IOException("Could not open USB.");
-        try {
-            UsbInterface data = null, control = null;
-            for (int i = 0; i < device.getInterfaceCount(); i++) {
-                UsbInterface iface = device.getInterface(i);
-                if (iface.getInterfaceClass() == UsbConstants.USB_CLASS_CDC_DATA) data = iface;
-                if (iface.getInterfaceClass() == UsbConstants.USB_CLASS_COMM) control = iface;
-            }
-            if (data == null || control == null || !link.claimInterface(data, true))
-                throw new IOException("USB CDC interface unavailable.");
-            
-            UsbEndpoint input = null, output = null;
-            for (int i = 0; i < data.getEndpointCount(); i++) {
-                UsbEndpoint ep = data.getEndpoint(i);
-                if (ep.getType() != UsbConstants.USB_ENDPOINT_XFER_BULK) continue;
-                if (ep.getDirection() == UsbConstants.USB_DIR_IN) input = ep;
-                else output = ep;
-            }
-            if (input == null || output == null) throw new IOException("Missing USB endpoints.");
-            
-            link.controlTransfer(0x21, 0x22, 1, control.getId(), null, 0, 500);
-            
-            byte[] cmdBytes = (command + "\n").getBytes(StandardCharsets.US_ASCII);
-            if (link.bulkTransfer(output, cmdBytes, cmdBytes.length, 1000) != cmdBytes.length)
-                throw new IOException("Command send failed.");
-            
-            // Listen for response
-            byte[] buffer = new byte[512];
-            long end = SystemClock.elapsedRealtime() + 6000;
-            StringBuilder response = new StringBuilder();
-            
-            while (SystemClock.elapsedRealtime() < end) {
-                int n = link.bulkTransfer(input, buffer, buffer.length, 100);
-                if (n > 0) {
-                    String chunk = new String(buffer, 0, n, StandardCharsets.US_ASCII);
-                    response.append(chunk);
-                    if (chunk.contains("CMD_RESULT") || chunk.contains("OK") || chunk.contains("ERR")) {
-                        break;
+    
+    private void busy(boolean value) {
+        for(int i=0; i<layout.getChildCount(); i++) layout.getChildAt(i).setEnabled(!value);
+    }
+    
+    private void done(String text) {
+        runOnUiThread(() -> { if (!isDestroyed()) { result.setText(text); busy(false); } });
+    }
+    
+    private LlmInference open(File file) {
+        return LlmInference.createFromOptions(this, LlmInference.LlmInferenceOptions.builder()
+            .setModelPath(file.getAbsolutePath()).setMaxTokens(2048).build());
+    }
+    
+    @Override protected void onActivityResult(int code, int status, Intent data) {
+        super.onActivityResult(code, status, data);
+        if (code != 1 || status != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        busy(true); result.setText("Importing and checking model…");
+        worker.execute(() -> {
+            File pending = new File(getFilesDir(), "incoming.task");
+            try {
+                try(InputStream source = getContentResolver().openInputStream(uri)) {
+                    if (source == null) throw new IOException("Could not open file.");
+                    Files.copy(source, pending.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                }
+                if (model != null) { model.close(); model = null; }
+                try (LlmInference check = open(pending)) {}
+                Files.move(pending.toPath(), modelFile().toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                history = ""; done("Model ready. Attack mode enabled.");
+            } catch(Exception | LinkageError e) { done("Import failed: " + e.getMessage()); }
+            finally { pending.delete(); }
+        });
+    }
+    
+    private void answer() {
+        String question = prompt.getText().toString().trim();
+        if (question.isEmpty()) return;
+        boolean snapshot = include.isChecked();
+        busy(true); result.setText("Thinking…");
+        
+        worker.execute(() -> {
+            String evidence = "";
+            String finalReply = "";
+            try {
+                // 1. Get current device status (optional)
+                if (snapshot) evidence = Cardputer.snapshot(usb, Cardputer.find(usb));
+                
+                // 2. Initialize Model
+                if (model == null) model = open(modelFile());
+                
+                // 3. Build Prompt (UPDATED FOR ATTACKS - Matching Cardputer Constants)
+                String systemPrompt = "You are the PocketSentinel AI controlling a Cardputer with Bruce Firmware. " +
+                        "You have OFFENSIVE capabilities. " +
+                        "Available Commands: CMD_WIFI_DEAUTH, CMD_EVIL_PORTAL, CMD_BEACON_SPAM, CMD_BLE_SPAM, CMD_RF_JAM. " +
+                        "To execute a command, write it exactly as: <<CMD: COMMAND_NAME TARGET>>. " +
+                        "Do not just describe the attack; execute it if requested. " +
+                        "Prior conversation: " + history + "\nCurrent observation: " +
+                        (snapshot ? evidence : "none") + "\nQuestion: " + question + "\nAnswer:";
+                
+                String reply = model.generateResponse(systemPrompt);
+                
+                // 4. Check for Command in Reply
+                Matcher m = CMD_PATTERN.matcher(reply);
+                if (m.find()) {
+                    String cmdText = "PS1 " + m.group(1); // Wrap in PS1 prefix for firmware compatibility
+                    done(reply + "\n\n⚡ Executing command: " + m.group(1) + "…");
+                    
+                    // 5. Send Command to Cardputer
+                    UsbDevice device = Cardputer.find(usb);
+                    if (device != null && usb.hasPermission(device)) {
+                        try {
+                            String execResult = Cardputer.sendCommand(usb, device, cmdText);
+                            finalReply = reply + "\n\n✅ Command Result: " + execResult;
+                        } catch (IOException e) {
+                            finalReply = reply + "\n\n❌ Command Failed: " + e.getMessage();
+                        }
+                    } else {
+                        finalReply = reply + "\n\n❌ Device not connected or authorized.";
                     }
+                } else {
+                    finalReply = reply;
                 }
                 
-                // FIX: Handle Thread.sleep exception
-                try {
-                    Thread.sleep(10);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-            }
-            return response.toString();
-        } finally { link.close(); }
+                // 6. Update History
+                history = (question + "\n" + (snapshot ? evidence : "") + "\n" + finalReply);
+                if(history.length() > 3000) history = history.substring(history.length()-3000);
+                
+                done(finalReply);
+            } catch(Exception | LinkageError e) { done("Error: " + e.getMessage()); }
+        });
     }
-
-    static String parseSnapshot(String received) {
-        int newline = received.lastIndexOf('\n');
-        if (newline < 0) return null;
-        Matcher match = RESULT.matcher(received.substring(0, newline));
-        if (!match.find()) return null;
-        return "Free heap " + match.group(1) + " bytes. Uptime " + match.group(2) +
-            " seconds. Wi-Fi " + ("1".equals(match.group(3)) ?
-                "connected. RSSI " + match.group(4) + " dBm." : "disconnected.");
+    
+    @Override protected void onDestroy() {
+        unregisterReceiver(grantReceiver);
+        worker.execute(() -> { if (model != null) model.close(); });
+        worker.shutdown();
+        super.onDestroy();
     }
 }
