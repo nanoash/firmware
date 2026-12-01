@@ -2,6 +2,7 @@
 #include "core/display.h"
 #include "core/mykeyboard.h"
 #include "core/sd_functions.h"
+#include "core/scrollableTextArea.h"
 #include <esp_system.h>
 #include <time.h>
 #include "core/wifi/wifi_common.h"
@@ -27,11 +28,7 @@ bool appendReport(uint32_t run, const char *event, const char *result, unsigned 
 }
 }
 
-void pocketSentinelMenu() {
-  String goal=keyboard("",76,"Lab goal (full exercise)");
-  if(TinyIntent::infer(goal)!=3) {
-    displayWarning("Choose a full lab exercise",true); return;
-  }
+static void runConfirmedLabExercise() {
   if(WiFi.status()!=WL_CONNECTED) {
     displayInfo("Select your lab Wi-Fi",true);
     wifiConnectMenu(WIFI_MODE_STA);
@@ -63,4 +60,77 @@ void pocketSentinelMenu() {
   String result=String("Admin: ")+LabAccess::label(a)+"\nDevice: "+(sameNetwork?LabAccess::label(d):"skipped")+"\nRun: "+id;
   result+=logged?"\nSaved: pocketsentinel.csv":"\nSD report incomplete";
   displayInfo(result,true);
+}
+
+namespace {
+void showReply(const String &reply) {
+  ScrollableTextArea area("PocketSentinel");
+  area.fromString(reply);
+  area.show(true);
+}
+String wifiReply() {
+  if(WiFi.status()!=WL_CONNECTED) return "Wi-Fi is disconnected.";
+  return String("Connected: ")+WiFi.SSID()+"\nLocal IP: "+WiFi.localIP().toString()+
+    "\nGateway: "+WiFi.gatewayIP().toString()+"\nRSSI: "+String(WiFi.RSSI())+" dBm";
+}
+String lastReport() {
+  if(!setupSdCard()) return "SD card unavailable.";
+  File f=SD.open(reportPath,FILE_READ);
+  if(!f) return "No exercise report yet.";
+  // Read only a bounded tail, not arbitrary files.
+  const size_t size=f.size();
+  const size_t start=size>1800?size-1800:0;
+  if(start && !f.seek(start)){f.close();return "Unable to read report.";}
+  if(start) {while(f.available() && f.read()!='\n'){}}
+  String tail;
+  tail.reserve(1801);
+  while(f.available() && tail.length()<1800){
+    int c=f.read();
+    if(c<0) break;
+    if(c=='\n' || (c>=32 && c<=126)) tail+=(char)c;
+  }
+  f.close();
+  return String("Recent exercise records\n")+tail;
+}
+String deviceReply() {
+  return String("Free heap: ")+String(ESP.getFreeHeap())+" bytes\nFlash: "+
+    String(ESP.getFlashChipSize())+" bytes\nUptime: "+String(millis()/1000)+" seconds";
+}
+String sdReply(){
+  if(!setupSdCard()) return "SD card unavailable.";
+  return String("SD mounted\nCard size: ")+String((unsigned long)(SD.cardSize()/1048576ULL))+" MiB";
+}
+}
+void pocketSentinelMenu() {
+  String lastReply="No response in this session.";
+  while(true) {
+    String prompt=keyboard("",76,"Ask PocketSentinel (help)");
+    if(prompt=="\x1B" || prompt.length()==0) return;
+    prompt.trim(); prompt.toLowerCase();
+    if(prompt=="exit" || prompt=="back" || prompt=="quit") return;
+    if(prompt=="full exercise" || prompt=="run full lab exercise"){
+      // Explicit command and existing START review are both required.
+      runConfirmedLabExercise();
+      lastReply="Lab exercise screen closed. Ask for the report to review saved results.";
+      continue;
+    }
+    if(prompt=="repeat" || prompt=="last response") {
+      showReply(lastReply); continue;
+    }
+    if(prompt=="help" || prompt=="what can you do"){
+      lastReply="Ask for Wi-Fi status, device information, SD card status, recent exercise report, or full exercise. Type exit to return.";
+    } else if(prompt.indexOf("wifi")>=0 || prompt.indexOf("wi-fi")>=0 || prompt.indexOf("connection details")>=0){
+      lastReply=wifiReply();
+    } else if(prompt.indexOf("report")>=0 || prompt.indexOf("history")>=0 || prompt.indexOf("last exercise")>=0){
+      lastReply=lastReport();
+    } else if(prompt.indexOf("sd card")>=0 || prompt.indexOf("storage")>=0){
+      lastReply=sdReply();
+    } else if(prompt.indexOf("device info")>=0 || prompt.indexOf("memory")>=0 || prompt.indexOf("uptime")>=0 || prompt.indexOf("free heap")>=0){
+      lastReply=deviceReply();
+    } else {
+      int intent=TinyIntent::infer(prompt);
+      lastReply=intent==3?"For the controlled lab exercise, type full exercise. No network action has been started.":"Not a supported command. Type help for the available commands.";
+    }
+    showReply(lastReply);
+  }
 }
