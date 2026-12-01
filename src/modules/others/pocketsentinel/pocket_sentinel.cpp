@@ -5,6 +5,7 @@
 #include "core/scrollableTextArea.h"
 #include <esp_system.h>
 #include <time.h>
+#include <cstring>
 #include "core/wifi/wifi_common.h"
 #include "lab_access.h"
 #include "tiny_intent.h"
@@ -63,6 +64,68 @@ static void runConfirmedLabExercise() {
 }
 
 namespace {
+// Store only fixed diagnostic categories, never prompts, replies, addresses or credentials.
+constexpr const char *memoryPath="/pocketsentinel_topics.bin";
+constexpr size_t memoryLimit=128;
+enum Topic : uint8_t { NONE=0, WIFI=1, DEVICE=2, STORAGE=3, REPORT=4 };
+const char *topicName(Topic t) {
+  switch(t) {
+    case WIFI: return "Wi-Fi status";
+    case DEVICE: return "Device information";
+    case STORAGE: return "SD card status";
+    case REPORT: return "Exercise report";
+    default: return "None";
+  }
+}
+struct TopicMemory {
+  uint8_t entries[memoryLimit]={};
+  size_t count=0;
+  bool loaded=false;
+  bool load() {
+    count=0;
+    loaded=false;
+    if(!setupSdCard()) return false;
+    if(!SD.exists(memoryPath)) {loaded=true;return true;}
+    File f=SD.open(memoryPath,FILE_READ);
+    if(!f) return false;
+    if(f.size()>memoryLimit) {f.close();return false;}
+    while(f.available() && count<memoryLimit) {
+      int v=f.read();
+      if(v<WIFI || v>REPORT) {f.close();count=0;return false;}
+      entries[count++]=(uint8_t)v;
+    }
+    f.close();loaded=true;return true;
+  }
+  Topic last() const {return count?static_cast<Topic>(entries[count-1]):NONE;}
+  bool remember(Topic t) {
+    if(t<WIFI || t>REPORT) return false;
+    if(!loaded && !load()) return false;
+    if(count==memoryLimit) {
+      memmove(entries,entries+1,memoryLimit-1);
+      count--;
+    }
+    entries[count++]=static_cast<uint8_t>(t);
+    File f=SD.open(memoryPath,FILE_WRITE);
+    if(!f) return false;
+    bool ok=f.write(entries,count)==count;
+    f.flush();f.close();return ok;
+  }
+  bool clear() {
+    if(!setupSdCard()) return false;
+    if(SD.exists(memoryPath) && !SD.remove(memoryPath)) return false;
+    count=0;loaded=true;return true;
+  }
+  String summary() const {
+    if(!loaded) return "Topic memory unavailable. Check SD card.";
+    String result=String("Last topic: ")+topicName(last())+"\nRemembered topics: "+String(count);
+    for(int i=1;i<=4;i++){
+      unsigned n=0;
+      for(size_t k=0;k<count;k++) if(entries[k]==i) n++;
+      result+="\n";result+=topicName(static_cast<Topic>(i));result+=": ";result+=String(n);
+    }
+    return result+"\nOnly diagnostic categories are saved.";
+  }
+};
 void showReply(const String &reply) {
   ScrollableTextArea area("PocketSentinel");
   area.fromString(reply);
@@ -103,6 +166,8 @@ String sdReply(){
 }
 void pocketSentinelMenu() {
   String lastReply="No response in this session.";
+  TopicMemory memory;
+  memory.load();
   while(true) {
     String prompt=keyboard("",76,"Ask PocketSentinel (help)");
     if(prompt=="\x1B" || prompt.length()==0) return;
@@ -117,20 +182,38 @@ void pocketSentinelMenu() {
     if(prompt=="repeat" || prompt=="last response") {
       showReply(lastReply); continue;
     }
-    if(prompt=="help" || prompt=="what can you do"){
-      lastReply="Ask for Wi-Fi status, device information, SD card status, recent exercise report, or full exercise. Type exit to return.";
+    Topic topic=NONE;
+    if(prompt=="forget memory" || prompt=="clear memory") {
+      if(keyboard("",5,"Clear saved topics? Type CLEAR")=="CLEAR")
+        lastReply=memory.clear()?"Saved topics cleared. Exercise CSV retained.":"Could not clear topics.";
+      else lastReply="Memory unchanged.";
+    } else if(prompt=="what do you remember" || prompt=="show memory" || prompt=="last topic") {
+      memory.load();
+      lastReply=memory.summary();
+    } else if(prompt=="refresh last topic" || prompt=="refresh") {
+      topic=memory.last();
+      switch(topic) {
+        case WIFI: lastReply=wifiReply();break;
+        case DEVICE: lastReply=deviceReply();break;
+        case STORAGE: lastReply=sdReply();break;
+        case REPORT: lastReply=lastReport();break;
+        default: lastReply="No remembered diagnostic topic.";
+      }
+    } else if(prompt=="help" || prompt=="what can you do"){
+      lastReply="Ask for Wi-Fi status, device information, SD card status, recent exercise report, or full exercise. Ask show memory, refresh last topic, or forget memory. Type exit to return.";
     } else if(prompt.indexOf("wifi")>=0 || prompt.indexOf("wi-fi")>=0 || prompt.indexOf("connection details")>=0){
-      lastReply=wifiReply();
+      topic=WIFI;lastReply=wifiReply();
     } else if(prompt.indexOf("report")>=0 || prompt.indexOf("history")>=0 || prompt.indexOf("last exercise")>=0){
-      lastReply=lastReport();
+      topic=REPORT;lastReply=lastReport();
     } else if(prompt.indexOf("sd card")>=0 || prompt.indexOf("storage")>=0){
-      lastReply=sdReply();
+      topic=STORAGE;lastReply=sdReply();
     } else if(prompt.indexOf("device info")>=0 || prompt.indexOf("memory")>=0 || prompt.indexOf("uptime")>=0 || prompt.indexOf("free heap")>=0){
-      lastReply=deviceReply();
+      topic=DEVICE;lastReply=deviceReply();
     } else {
       int intent=TinyIntent::infer(prompt);
       lastReply=intent==3?"For the controlled lab exercise, type full exercise. No network action has been started.":"Not a supported command. Type help for the available commands.";
     }
+    if(topic!=NONE && !memory.remember(topic)) lastReply+="\nTopic not saved to SD.";
     showReply(lastReply);
   }
 }
