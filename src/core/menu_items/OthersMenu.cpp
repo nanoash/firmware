@@ -12,8 +12,11 @@
 #include "modules/others/u2f.h"
 // Removed: #include "modules/others/timer.h"
 
+void pocketSentinelMenu();
+
 void OthersMenu::optionsMenu() {
     options = {
+        {"PocketSentinel", pocketSentinelMenu},
         {"QRCodes",      qrcode_menu                  },
         {"Megalodon",    shark_setup                  },
 
