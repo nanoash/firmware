@@ -32,6 +32,24 @@ Alternatively, you can download the latest binary from releases or actions and f
 esptool.py --port /dev/ttyACM0 write_flash 0x00000 Bruce-<device>.bin
 ```
 
+## PocketSentinel offline assistant
+
+PocketSentinel adds an offline, prompt-driven assistant for defensive lab diagnostics on the M5Stack Cardputer ADV. The existing Bruce manual interface remains available.
+
+The Android companion source is in [`android/`](./android). It runs on ARM64 Android devices such as the Galaxy Z Flip7 and supports both MediaPipe `.task` models and single-file `.gguf` models through the offline llama.cpp runtime. Import a model with **Choose offline model**, then ask questions in the app. A connected Cardputer can provide current free-heap, uptime, Wi-Fi, and RSSI readings over USB-C.
+
+The Android build requires JDK 21, Android SDK 35, Android NDK r28, CMake, Ninja, and Gradle 8.9. From this repository, run:
+
+```sh
+cd android
+export ANDROID_NDK_HOME=/path/to/android-ndk-r28c
+./gradlew assembleDebug
+```
+
+The APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. Keep several gigabytes of free storage when importing a 7B GGUF model because the app copies the model into private storage. GGUF inference uses the phone CPU with a 2,048-token context.
+
+For the Cardputer model files, copy [`sd_files/pocketsentinel/`](./sd_files/pocketsentinel) to the root of a microSD card. The files must be at `/pocketsentinel/tokens.txt` and `/pocketsentinel/weights.bin`.
+
 **For m5stack devices**
 
 If you already use M5Launcher to manage your m5stack device, you can install it with OTA
